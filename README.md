@@ -6,7 +6,7 @@
 ![Gemini](https://img.shields.io/badge/LLM-Gemini%20Flash-8E75B2)
 ![SQLite](https://img.shields.io/badge/storage-SQLite-lightgrey)
 
-A merchant-side API that makes a small shop transactable by AI buyer agents. A messy raw product catalog is enriched once by an LLM into structured data; agents then browse it, negotiate within hard-coded guardrails, and pay through Razorpay (test mode) under a merchant-set spend mandate. Every decision lands in an audit log shown on a live dashboard.
+A merchant-side API that makes a small shop transactable by AI buyer agents. A messy raw product catalog is enriched once by an LLM into structured data; agents then browse it, negotiate within hard-coded guardrails, and check out through payments-service and Razorpay Test Mode under a merchant-set spend mandate. Every decision lands in an audit log shown on a live dashboard.
 
 - **Catalog** — LLM-enriched descriptions, categories, tags and prices, stored in SQLite and served without per-request LLM calls.
 - **Negotiation** — discounts are decided by deterministic rules (≤5% off, order ≥ ₹10,000). The LLM only explains the decision.
@@ -15,7 +15,7 @@ A merchant-side API that makes a small shop transactable by AI buyer agents. A m
 
 ## Data model
 
-Three tables in `models.py`. There are no database foreign keys; the dotted links are logical references resolved by the app (`AuditLog.linked_entity_*` is a polymorphic pointer to a catalog item or a mandate).
+The catalog, mandates and activity log live in SQLite. `CheckoutIntent` also stores the authorized terms, the linked payments-service order and whether capture was logged. The dotted links below are logical references.
 
 ```mermaid
 erDiagram
@@ -61,48 +61,61 @@ erDiagram
 
 ## Setup
 
-Requires Python 3.14, a [Gemini API key](https://aistudio.google.com/) and a Razorpay **test-mode** key pair.
+Use sibling checkouts of this repository and the [full payments-service API](https://github.com/Adithya1217/payments-service). Docker Compose runs the payment API on loopback port 8001 so the catalog can keep port 8000.
 
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env        # then fill in the keys
-python seed.py              # 15 raw SKUs + 1 mandate (safe to re-run)
-python run_enrichment.py    # one-time LLM enrichment pass
-uvicorn main:app --reload   # API + dashboard at http://localhost:8000
-```
+1. In `../payments-service`, configure the Compose environment with a local PostgreSQL password and matching `DATABASE_URL`, `API_PORT=8001`, and the Razorpay **Test Mode** key pair. For capture confirmation, configure a signing secret and deliver signed Test Mode capture webhooks to the payment service. On a loopback-only API, use an authorized webhook delivery setup or set `RECONCILIATION_ENABLED=true` in the payments-service Compose environment for its scheduled reconciliation. Follow the [payments-service deploy guide](https://github.com/Adithya1217/payments-service/blob/main/docs/deploy.md#compose-deployment-with-razorpay-test-mode).
 
-In a second terminal, run the sample buyer agent:
+   ```sh
+   cd ../payments-service
+   docker compose up --build --wait api
+   ```
 
-```bash
-python demo_agent.py --happy      # or --failure, or a free-text request
-```
+2. In `catalog-agent`, use Python 3.14 and fill in `.env` using the configuration below.
 
-When a run reaches payment, a checkout link opens in your browser. Pay with a Razorpay test card (e.g. `4100 2800 0000 1007`, any future expiry/CVV, any 4–10 digit OTP).
+   ```sh
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   cp .env.example .env
+   python seed.py
+   uvicorn main:app --host 127.0.0.1 --port 8000
+   ```
 
-Run the guardrail logic check with `python test_negotiate_logic.py`.
+3. In another catalog terminal, run `.venv/bin/python demo_agent.py --happy` for blue pens or `.venv/bin/python demo_agent.py --failure` for the bulk sticky notes cap rejection. Open the printed Checkout link and finish a [Razorpay Test Mode payment](https://razorpay.com/docs/payments/dashboard/test-live-modes). The receipt appears when payments-service reports `PAID`. Keep the printed checkout ID and use `.venv/bin/python demo_agent.py --resume CHECKOUT_ID` if the browser closes, capture is still pending, or the service is temporarily unavailable. A new purchase run creates a new checkout ID.
 
 ## Configuration
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `GEMINI_API_KEY` | yes | Enrichment, negotiation explanations, agent |
-| `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` | yes | Razorpay order creation (use test keys) |
-| `API_KEY` | recommended | When set, `POST /negotiate` and `POST /payment` require an `X-API-Key` header |
-| `DB_PATH` | no | SQLite file location (default `data/store.db`) |
-| `LOG_LEVEL` | no | Python log level (default `INFO`) |
-| `API_BASE_URL` | no | Where `demo_agent.py` finds the API (default `http://localhost:8000`) |
+| Variable | Purpose |
+|---|---|
+| `GEMINI_API_KEY` | Required for model-assisted browsing and negotiation explanations. Seeding and checkout authorization work without it. |
+| `PAYMENTS_SERVICE_URL` | Full API origin reachable by the catalog server, for example `http://127.0.0.1:8001`. Use loopback or a trusted private network. The public Render walkthrough cannot process checkout. |
+| `RAZORPAY_KEY_ID` | Public `rzp_test_…` key ID for the CLI, matching the test key configured in payments-service. The key secret and webhook secret belong only in payments-service. |
+| `API_KEY` | Shared key for trusted catalog callers. Required for both payment endpoints. When configured, negotiation also requires it. |
+| `DB_PATH` | SQLite file location, default `data/store.db`. Keep it across restarts to resume checkouts. |
+| `LOG_LEVEL` | Log level, default `INFO`. |
+| `API_BASE_URL` | Catalog API origin for the CLI, default `http://localhost:8000`. |
 
 ## API
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/` | – | Live AI Activity dashboard |
-| `GET` | `/health` | – | Liveness/readiness probe (checks the DB) |
-| `GET` | `/catalog` | – | Enriched catalog |
-| `POST` | `/negotiate` | `X-API-Key` | Propose quantity + discount; returns approved/blocked, final price, reason |
-| `POST` | `/payment` | `X-API-Key` | Mandate check, then Razorpay order; held open until Checkout completes |
-| `GET` | `/audit-log` | – | Full decision timeline |
+| `GET` | `/health` | – | SQLite readiness |
+| `GET` | `/catalog` | – | Enriched catalog and merchant checkout price in paise, if available |
+| `POST` | `/negotiate` | `X-API-Key` when configured | Rule-checked offer on the merchant price |
+| `POST` | `/payment` | `X-API-Key` | Start or retry checkout with `checkout_id` (UUID), `agent_id`, `mandate_id`, `item_id`, `quantity` and optional `requested_discount_pct`. Reuse the UUID and the same terms for retries. |
+| `GET` | `/payment/{checkout_id}?agent_id=…` | `X-API-Key` | Read current checkout state. A linked Razorpay order is ready for Checkout. Only `PAID` confirms capture. |
+| `GET` | `/audit-log` | – | Decision timeline |
+
+Checkout uses prices and categories maintained by the merchant in `payment.py`. The seeded range-priced pencil box and variable combo are browse-only. The shared API key grants trusted callers access to the catalog's payment routes. The server checks that the declared buyer owns the mandate and that the purchase fits its status, scope and cap.
+
+## Tests
+
+```sh
+pip install httpx2
+python test_negotiate_logic.py
+python -m unittest -v test_checkout
+```
 
 ## Deployment
 
@@ -115,9 +128,11 @@ docker run -p 8000:8000 --env-file .env -v time-and-co-data:/app/data time-and-c
 
 The container seeds an empty database on start, runs as a non-root user, persists SQLite on the `/app/data` volume, and exposes a `HEALTHCHECK` against `/health`. The seed loads `data/seed_data.json`, a pre-enriched catalog snapshot, so no enrichment run is needed.
 
-**PaaS (Render, Railway, Heroku, …)** — `render.yaml` (Render blueprint) and the `Procfile` are ready; set the env vars above, set `API_KEY`, and use `/health` as the health-check path.
+For checkout from Docker, set `PAYMENTS_SERVICE_URL` to an origin reachable from inside the catalog container, such as the payments API service name and port on a shared private Docker network. Use the loopback URL for the host-side setup above.
 
-**CI** — `.github/workflows/ci.yml` installs dependencies, runs the guardrail check and smoke-imports the app on every push.
+**PaaS (Render, Railway, Heroku, …)** — `render.yaml` (Render blueprint) and the `Procfile` are ready; use `/health` as the health-check path. Enable checkout only when the catalog can reach a trusted private payments-service API.
+
+**CI** — `.github/workflows/ci.yml` installs dependencies, runs the guardrail and checkout checks and smoke-imports the app on every push.
 
 ## Project layout
 
@@ -125,7 +140,7 @@ The container seeds an empty database on start, runs as a non-root user, persist
 main.py             FastAPI routes
 models.py           SQLAlchemy schema
 negotiate.py        Deterministic discount rules + LLM explanation
-payment.py          Mandate checks and Razorpay wrapper
+payment.py          Merchant pricing, mandate checks and payments-service client
 checkout.py         Human-in-the-loop Checkout flow (Razorpay needs a human step)
 audit.py            Audit-log writer
 llm.py              Gemini client with retry and model fallback
@@ -138,7 +153,7 @@ storefront/                    Static storefront page
 
 ## Limitations
 
-- Test-mode payments only; Razorpay requires a human to complete Checkout, so payment confirmation is polled rather than webhook-driven.
+- Test Mode requires a human to complete Checkout. The CLI polls payments-service, which needs a signed capture webhook or reconciliation to reach `PAID`.
 - One mandate is a single-transaction cap, not a running balance.
 - Single merchant, single mandate, SQLite storage. Scaling past one instance would mean swapping SQLite for a server database in `models.py`.
 - `/catalog`, `/audit-log` and the dashboard are public; put them behind your proxy's auth if the data is sensitive.
