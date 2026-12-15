@@ -1,220 +1,151 @@
-"""
-checkout.py -- reusable human-in-the-loop Razorpay Checkout helper.
+"""Serve human Razorpay Test Mode Checkout while observing catalog payment status."""
 
-POST /payment creates a real order, then blocks polling for up to 240s for
-a human to complete Razorpay Checkout out-of-band -- see payment.py's
-module docstring for why this has to work this way (Razorpay has no
-server-to-server payment-completion API; even test mode requires a human
-to click through the mock bank page). This module is the reusable half of
-that dance, callable
-by demo_agent.py on every run:
-
-  1. Fire the blocking POST /payment call in a background thread.
-  2. Meanwhile, poll Razorpay's own Orders API for the order that call
-     just created (matched by the agent_id/item_id in its notes).
-  3. Serve a templated Checkout.js page against that real order, on a local throwaway server.
-  4. Print the checkout URL clearly so a human can click through in time.
-  5. Wait for step 1 to resolve and return its result.
-
-If the payment call blocks on a mandate check (spend cap / category
-scope) before ever calling payment.create_order(), no order ever appears
-on Razorpay -- this is detected and reported rather than waited out.
-"""
-
+from contextlib import ExitStack, contextmanager
 import http.server
+import json
 import os
+import re
 import threading
 import time
+from uuid import UUID
 import webbrowser
 
 import requests
-from dotenv import load_dotenv
 
 import console_ui as ui
-from payment import get_client
 
-load_dotenv()
 
-HEADERS = {"X-API-Key": os.environ["API_KEY"]} if os.environ.get("API_KEY") else {}
-
-# Only the key, amount, description and order_id are templated.
 CHECKOUT_HTML_TEMPLATE = """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>Time & Co. -- Checkout</title></head>
+<html lang="en">
+<head><meta charset="utf-8"><title>Time &amp; Co. Checkout</title></head>
 <body>
-<h3>{description}</h3>
-<button id="rzp-button1">Pay</button>
+<h3>Time &amp; Co. test checkout</h3>
+<button id="pay">Pay</button>
+<p id="status" role="status"></p>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
-var options = {{
-    "key": "{key_id}",
-    "amount": "{amount_paise}",
-    "currency": "INR",
-    "name": "Time & Co.",
-    "description": "{description}",
-    "order_id": "{order_id}",
-    "handler": function (response){{
-        document.title = "PAYMENT_SUCCESS";
-        document.body.innerHTML = "<pre id='result'>" + JSON.stringify(response, null, 2) + "</pre>";
-    }},
-    "modal": {{
-        "ondismiss": function() {{
-            document.title = "MODAL_DISMISSED";
-        }}
-    }},
-    "theme": {{ "color": "#cc785c" }}
+const options = {options};
+const statusText = document.getElementById("status");
+options.handler = () => {{
+    statusText.textContent = "Checkout submitted. Check the terminal for capture confirmation.";
+    document.getElementById("pay").disabled = true;
 }};
-var rzp1 = new Razorpay(options);
-rzp1.on('payment.failed', function (response){{
-    document.title = "PAYMENT_FAILED";
-    document.body.innerHTML = "<pre id='result'>" + JSON.stringify(response.error, null, 2) + "</pre>";
+options.modal = {{ondismiss: () => {{ statusText.textContent = "Checkout closed."; }}}};
+const checkout = new Razorpay(options);
+checkout.on("payment.failed", () => {{
+    statusText.textContent = "Checkout failed. You can try again on this page.";
 }});
-document.getElementById('rzp-button1').onclick = function(e){{
-    rzp1.open();
-    e.preventDefault();
-}}
+document.getElementById("pay").onclick = () => checkout.open();
 </script>
 </body>
 </html>
 """
 
 
-def _find_order_once(agent_id: str, item_id: int, since_ts: float) -> dict | None:
-    """Look for the most recent Razorpay order matching this agent_id/item_id
-    (as stored in payment.create_order()'s notes), created at or after
-    since_ts so a stale order from an earlier run isn't matched by mistake.
-    """
-    client = get_client()
-    orders = client.order.all({"count": 10}).get("items", [])
-    for order in orders:
-        notes = order.get("notes") or {}
-        if (
-            str(notes.get("agent_id")) == str(agent_id)
-            and str(notes.get("item_id")) == str(item_id)
-            and order.get("created_at", 0) >= int(since_ts) - 2  # small clock-skew allowance
-        ):
-            return order
-    return None
-
-
-def _serve_checkout(order: dict, description: str) -> str:
-    """Serve the proven Checkout.js page for `order` on a local throwaway
-    HTTP server (daemon thread, OS-assigned free port so concurrent runs
-    never collide). Returns the URL to open."""
-    key_id = os.environ.get("RAZORPAY_KEY_ID")
-    if not key_id:
-        raise RuntimeError("RAZORPAY_KEY_ID not set")
-
-    html = CHECKOUT_HTML_TEMPLATE.format(
-        key_id=key_id,
-        amount_paise=order["amount"],
-        description=description,
-        order_id=order["id"],
-    ).encode("utf-8")
+@contextmanager
+def _serve_checkout(order: dict, key_id: str):
+    options = json.dumps({
+        "key": key_id, "order_id": order["razorpay_order_id"],
+        "amount": order["amount_paise"], "currency": order["currency"],
+        "name": "Time & Co.", "theme": {"color": "#cc785c"},
+    }).replace("<", "\\u003c")
+    page = CHECKOUT_HTML_TEMPLATE.format(options=options).encode()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(page)))
             self.end_headers()
-            self.wfile.write(html)
+            self.wfile.write(page)
 
         def log_message(self, fmt, *args):
-            pass  # keep terminal output clean
+            pass
 
-    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    port = httpd.server_address[1]
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return f"http://127.0.0.1:{port}/"
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}/"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _catalog_request(method: str, base_url: str, path: str, **kwargs) -> dict:
+    try:
+        response = requests.request(
+            method, f"{base_url.rstrip('/')}{path}", timeout=(3, 25),
+            headers={"X-API-Key": os.environ.get("API_KEY", "")}, allow_redirects=False,
+            **kwargs,
+        )
+        body = response.json()
+    except (requests.RequestException, ValueError):
+        return {"status_code": 503, "body": {"detail": "Catalog API unavailable. Resume this same checkout."}}
+    if not isinstance(body, dict):
+        body = {"detail": "Invalid catalog checkout response"}
+    # The CLI exposes catalog results only. Keep infrastructure error pages out of the conversation.
+    return {"status_code": response.status_code, "body": body}
 
 
 def pay_with_checkout(
-    payload: dict,
-    base_url: str = "http://localhost:8000",
-    order_lookup_timeout: float = 60,
-    request_timeout: float = 300,
+    base_url: str, checkout_id: UUID, agent_id: str, *, payload: dict | None = None,
+    wait_seconds: float = 240, interval: float = 3,
 ) -> dict:
-    """Fire POST /payment with `payload` (must include agent_id, item_id --
-    used to find the resulting order), print a checkout link the moment a
-    real order exists, and return {"status_code", "body"} once the request
-    resolves (approved, blocked, or timed out).
+    path = f"/payment/{checkout_id}"
+    ui.note(f"Checkout ID {checkout_id}. Resume with python demo_agent.py --resume {checkout_id}")
 
-    order_lookup_timeout keeps searching for the order for up to this long
-    OR until the payment request itself finishes, whichever comes first --
-    it is not a fixed short window disconnected from how long /payment
-    actually takes. create_order() normally returns in well under a
-    second, but a live run surfaced it occasionally taking noticeably
-    longer than that on Razorpay's side; 60s gives real headroom without
-    approaching poll_payment_status's own 240s ceiling.
-    """
-    since_ts = time.time()
-    result_box: dict = {}
-    done = threading.Event()
+    def get_status():
+        return _catalog_request("GET", base_url, path, params={"agent_id": agent_id})
 
-    def run_payment_request():
-        try:
-            resp = requests.post(
-                f"{base_url}/payment", json=payload, headers=HEADERS, timeout=request_timeout
-            )
-            try:
-                body = resp.json()
-            except ValueError:
-                body = resp.text
-            result_box["status_code"] = resp.status_code
-            result_box["body"] = body
-        except requests.RequestException as e:
-            result_box["status_code"] = None
-            result_box["body"] = {"error": str(e)}
-        finally:
-            done.set()
+    def start(terms):
+        request = _catalog_request("POST", base_url, "/payment", json=terms)
+        if request["status_code"] == 503:
+            time.sleep(interval)
+            request = _catalog_request("POST", base_url, "/payment", json=terms)
+        return request
 
-    thread = threading.Thread(target=run_payment_request, daemon=True)
-    thread.start()
-
-    order = None
-    deadline = time.monotonic() + order_lookup_timeout
-    while time.monotonic() < deadline and not done.is_set():
-        order = _find_order_once(payload["agent_id"], payload["item_id"], since_ts)
-        if order:
-            break
-        time.sleep(1)
-
-    if order:
-        # The order's existence is itself proof the mandate check already
-        # passed -- payment.py only calls create_order() after that check
-        # (see this module's docstring). Announce both stages now, in the
-        # order they actually happened, instead of waiting for the whole
-        # blocking call (which still has to wait on the human checkout
-        # step) to resolve before the console says anything about them.
-        ui.mandate_passed()
-        ui.razorpay_order_created(order.get("id", "-"), order.get("amount"))
-
-        description = f"Time & Co. -- item #{payload['item_id']} x{payload['quantity']}"
-        url = _serve_checkout(order, description)
-        ui.checkout_ready(url)
-        try:
-            # Best-effort convenience: the URL above is already the
-            # source of truth and is printed regardless of whether this
-            # succeeds (e.g. no GUI browser available on this machine).
-            webbrowser.open(url)
-        except Exception:
-            pass
-    elif not done.is_set():
-        ui.checkout_note("(no matching Razorpay order appeared within the lookup window)")
+    if payload is None:
+        result = get_status()
+        body = result["body"]
+        order = body.get("order", {})
+        if result["status_code"] == 202 and order.get("attempt_status") is None:
+            result = start({
+                "checkout_id": str(checkout_id), "agent_id": agent_id, "mandate_id": body["mandate_id"],
+                "item_id": body["item_id"], "quantity": body["quantity"],
+                "requested_discount_pct": body["requested_discount_pct"],
+            })
     else:
-        ui.checkout_note(
-            "(payment call finished before any Razorpay order was created -- "
-            "likely blocked by a mandate check before Razorpay was ever contacted)"
-        )
+        result = start({**payload, "checkout_id": str(checkout_id), "agent_id": agent_id})
 
-    thread.join()
-    return {
-        "status_code": result_box.get("status_code"),
-        "body": result_box.get("body"),
-        # Lets the caller avoid re-announcing mandate-passed/order-created
-        # when this function already did so above (the common case). Only
-        # false in the rare case the order-lookup window expired before a
-        # matching order was found, or no order was ever created at all.
-        "order_announced": order is not None,
-    }
+    deadline = time.monotonic() + wait_seconds
+    with ExitStack() as stack:
+        checkout_opened = False
+        while True:
+            status = result["status_code"]
+            order = result["body"].get("order", {})
+            if status not in (200, 202, 503) or order.get("status") in ("PAID", "CANCELLED") or order.get("attempt_status") == "FAILED":
+                return result
+            if status == 503 and not checkout_opened:
+                return result
+            if order.get("status") == "AWAITING_PAYMENT" and not checkout_opened:
+                key_id = os.environ.get("RAZORPAY_KEY_ID", "")
+                if not re.fullmatch(r"rzp_test_[A-Za-z0-9]+", key_id):
+                    return {"status_code": 503, "body": {"detail": "Set the matching public Razorpay Test Mode key ID, then resume."}}
+                url = stack.enter_context(_serve_checkout(order, key_id))
+                checkout_opened = True
+                ui.mandate_passed()
+                ui.razorpay_order_created(order["razorpay_order_id"], order["amount_paise"])
+                ui.checkout_ready(url)
+                try:
+                    webbrowser.open(url)
+                except Exception:
+                    pass  # The printed URL is also available for manual opening.
+            if time.monotonic() >= deadline:
+                return {"status_code": 202, "body": {"detail": "Capture is still unconfirmed. Resume this same checkout."}}
+            time.sleep(interval)
+            result = get_status()

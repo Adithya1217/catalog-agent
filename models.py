@@ -79,6 +79,23 @@ class Mandate(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
 
+class CheckoutIntent(Base):
+    """Persist the authorized terms before making any upstream request."""
+
+    __tablename__ = "checkout_intents"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    agent_id: Mapped[str] = mapped_column(String, nullable=False)
+    mandate_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    item_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    requested_discount_pct: Mapped[str] = mapped_column(String, nullable=False)
+    amount_paise: Mapped[int] = mapped_column(Integer, nullable=False)
+    service_url: Mapped[str] = mapped_column(String, nullable=False)
+    order_id: Mapped[str | None] = mapped_column(String)
+    paid_logged: Mapped[bool] = mapped_column(default=False, nullable=False)
+
+
 class AuditLog(Base):
     """Every AI-driven or money-adjacent decision, explainable and timestamped."""
 

@@ -9,6 +9,7 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements.txt httpx2
       - run: python test_negotiate_logic.py
+      - run: python -m unittest -v test_checkout
       - run: python -c "import main"

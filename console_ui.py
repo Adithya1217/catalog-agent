@@ -246,7 +246,7 @@ def checkout_ready(url: str) -> None:
         Panel(
             f"A person must complete this checkout for the payment to capture.\n\n"
             f"[bold cyan]{url}[/bold cyan]\n\n"
-            f"[dim]The system is polling Razorpay for capture until this completes or times out.[/dim]",
+            f"[dim]The terminal checks payments-service for capture.[/dim]",
             title="[bold yellow]Human-in-the-loop checkout[/bold yellow]",
             border_style="yellow",
             padding=(1, 2),
@@ -258,27 +258,25 @@ def checkout_note(message: str) -> None:
     console.print(f"[dim]{message}[/dim]")
 
 
-def payment_authorized(payment_id: str) -> None:
-    ok(f"PAYMENT AUTHORIZED [dim]({payment_id})[/dim]")
+def payment_captured() -> None:
+    ok("PAYMENT CAPTURED")
 
 
 def payment_not_completed(reason: str) -> None:
     blocked("PAYMENT NOT COMPLETED", reason)
 
 
-def receipt(product_name, amount, order_id, guardrail_passed, payment_id) -> None:
+def receipt(product_name, amount, order_id, provider_order_id) -> None:
     """Final receipt. Every field is a real value passed in by the caller."""
     amount_str = f"₹{amount:,.2f}" if isinstance(amount, (int, float)) else "-"
-    guard = "[green]✓ Passed[/green]" if guardrail_passed else "[dim]— not applicable[/dim]"
 
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="dim", no_wrap=True)
     grid.add_column()
     grid.add_row("Product:", f"[bold]{product_name}[/bold]")
     grid.add_row("Amount:", f"[bold]{amount_str}[/bold]")
-    grid.add_row("Razorpay Order:", str(order_id))
-    grid.add_row("Razorpay Payment:", str(payment_id))
-    grid.add_row("Guardrail:", guard)
+    grid.add_row("Payments service order:", str(order_id))
+    grid.add_row("Razorpay order:", str(provider_order_id))
     grid.add_row("Mandate:", "[green]✓ Authorized[/green]")
     grid.add_row("Audit Trail:", "[green]✓ Recorded[/green]")
 

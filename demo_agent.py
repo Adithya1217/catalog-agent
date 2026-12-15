@@ -34,6 +34,7 @@ arguments at all prompts interactively for a choice.
 
 import os
 import sys
+from uuid import UUID, uuid4
 
 import requests
 from dotenv import load_dotenv
@@ -61,8 +62,8 @@ plain-English sentences -- this is shown directly to the customer, so make it re
 You have three tools: get_catalog, negotiate, and pay. Browse the catalog first so you have \
 real item ids, prices and stock levels -- never invent them. Requesting a discount via negotiate \
 is optional; only ask for one if the order is genuinely large, and never ask for more than a \
-modest discount. Only call pay once you have a specific item, quantity and an agreed price \
-(the negotiated price if you negotiated, otherwise the plain catalog price).
+modest discount. Pay only once for a specific item and quantity. Use checkout_price_paise for \
+merchant pricing (null means browse-only), and pass the approved discount percentage if negotiated.
 
 If negotiate or pay comes back blocked, explain plainly to the customer why, in your own words \
 based on the reason given -- and stop. Do not retry a blocked request with the same terms, and \
@@ -73,7 +74,7 @@ FUNCTION_DECLARATIONS = [
         "name": "get_catalog",
         "description": (
             "Browse Time & Co.'s current catalog: item ids, names, descriptions, "
-            "categories, prices in INR, and stock levels."
+            "categories, display prices in INR, merchant checkout prices in paise, and stock levels."
         ),
         "parameters": {"type": "object", "properties": {}},
     },
@@ -110,12 +111,12 @@ FUNCTION_DECLARATIONS = [
             "properties": {
                 "item_id": {"type": "integer"},
                 "quantity": {"type": "integer"},
-                "agreed_price": {
+                "requested_discount_pct": {
                     "type": "number",
-                    "description": "Final per-unit price agreed (negotiated price, or the plain catalog price).",
+                    "description": "Approved discount percentage, or 0 for the merchant price.",
                 },
             },
-            "required": ["item_id", "quantity", "agreed_price"],
+            "required": ["item_id", "quantity"],
         },
     },
 ]
@@ -140,18 +141,14 @@ def tool_negotiate(item_id: int, quantity: int, requested_discount_pct: float = 
     return {"status_code": resp.status_code, "body": resp.json()}
 
 
-def tool_pay(item_id: int, quantity: int, agreed_price: float):
-    payload = {
-        "agent_id": AGENT_ID,
-        "mandate_id": MANDATE_ID,
-        "item_id": item_id,
-        "quantity": quantity,
-        "agreed_price": agreed_price,
-    }
-    return pay_with_checkout(payload, base_url=BASE_URL)
+def tool_pay(item_id: int, quantity: int, requested_discount_pct: float = 0.0, *, checkout_id: UUID):
+    return pay_with_checkout(BASE_URL, checkout_id, AGENT_ID, payload={
+        "mandate_id": MANDATE_ID, "item_id": item_id, "quantity": quantity,
+        "requested_discount_pct": requested_discount_pct,
+    })
 
 
-TOOL_IMPLS = {"get_catalog": tool_get_catalog, "negotiate": tool_negotiate, "pay": tool_pay}
+TOOL_IMPLS = {"get_catalog": tool_get_catalog, "negotiate": tool_negotiate}
 
 
 def _call_gemini_tools(contents: list) -> dict:
@@ -168,11 +165,8 @@ def run_agent(user_request: str, max_turns: int = MAX_TURNS):
     model decides the sequence of tool calls itself; this just executes
     whatever it asks for against the real API and feeds the result back.
 
-    Presentation is delegated to console_ui; the control flow, tool calls
-    and API interactions below are unchanged. The local bookkeeping vars
-    (catalog_items / selected_item / last_reasoning / negotiate_body) only
-    feed the console's tables and final receipt -- they never influence
-    what the agent decides or what gets sent anywhere.
+    The loop tracks one checkout for this purchase request and reuses its
+    result if the model calls pay again.
     """
     ui.header()
     ui.purchase_intent(user_request, AGENT_ID, MANDATE_ID)
@@ -180,7 +174,9 @@ def run_agent(user_request: str, max_turns: int = MAX_TURNS):
     catalog_items: list = []
     selected_item: dict | None = None
     last_reasoning: str | None = None
-    negotiate_body: dict | None = None
+    checkout_id = uuid4()
+    payment_args = None
+    payment_result = None
 
     contents = [
         {"role": "user", "parts": [{"text": SYSTEM_PREAMBLE + "\n\nCustomer request: " + user_request}]}
@@ -223,17 +219,22 @@ def run_agent(user_request: str, max_turns: int = MAX_TURNS):
             ui.stage("MERCHANT API → MANDATE CHECK → RAZORPAY")
         ui.tool_call(name, args_str)
 
-        result = TOOL_IMPLS[name](**args)
+        repeated_payment = False
+        if name == "pay":
+            terms = {"requested_discount_pct": 0.0, **args}
+            if payment_result is None:
+                payment_args = terms
+                payment_result = result = tool_pay(checkout_id=checkout_id, **terms)
+            elif terms == payment_args:
+                result = payment_result
+                repeated_payment = True
+            else:
+                result = {"status_code": 409, "body": {"detail": "This run already attempted checkout with different terms."}}
+        else:
+            result = TOOL_IMPLS[name](**args)
 
-        _render_tool_result(
-            name,
-            args,
-            result,
-            catalog_items,
-            selected_item,
-            last_reasoning,
-            negotiate_body,
-        )
+        if not repeated_payment:
+            _render_tool_result(name, args, result, catalog_items, selected_item, last_reasoning)
 
         # Bookkeeping for the console's table/receipt only.
         if name == "get_catalog" and result.get("status_code") == 200:
@@ -241,10 +242,8 @@ def run_agent(user_request: str, max_turns: int = MAX_TURNS):
         elif name in ("negotiate", "pay"):
             item_id = args.get("item_id")
             selected_item = next((i for i in catalog_items if i.get("id") == item_id), selected_item)
-            if name == "negotiate" and result.get("status_code") == 200:
-                negotiate_body = result.get("body") or {}
-            if name == "pay":
-                _render_receipt_if_complete(result, selected_item, negotiate_body)
+            if name == "pay" and not repeated_payment:
+                _render_receipt_if_complete(result, selected_item)
 
         contents.append(
             {"role": "user", "parts": [{"functionResponse": {"name": name, "response": {"result": result}}}]}
@@ -255,7 +254,7 @@ def run_agent(user_request: str, max_turns: int = MAX_TURNS):
     ui.run_end()
 
 
-def _render_tool_result(name, args, result, catalog_items, selected_item, last_reasoning, negotiate_body):
+def _render_tool_result(name, args, result, catalog_items, selected_item, last_reasoning):
     """Render one real tool result. Values shown come straight from
     `result`; nothing is synthesised."""
     status = result.get("status_code")
@@ -282,37 +281,17 @@ def _render_tool_result(name, args, result, catalog_items, selected_item, last_r
         return
 
     if name == "pay":
-        # checkout.py already announces mandate-passed/order-created the
-        # moment it finds the real order (before the human checkout step),
-        # so the common case doesn't repeat them here. The fallback below
-        # only fires in the rare case that announcement didn't happen yet
-        # (the order-lookup window expired before checkout.py found it).
-        already_announced = bool(result.get("order_announced"))
-
+        order = body.get("order", {})
         if status == 403:
-            # Mandate check (spend cap / category scope) refused it before
-            # Razorpay was ever contacted.
             ui.mandate_blocked(_detail_text(body, status))
-        elif status == 200 and isinstance(body, dict):
-            if not already_announced:
-                ui.mandate_passed()
-                order = body.get("order") or {}
-                ui.razorpay_order_created(order.get("id", "-"), order.get("amount"))
-            payment = body.get("payment") or {}
-            ui.payment_authorized(payment.get("id", "-"))
-        elif status == 402:
-            # Mandate passed; a real order exists but no human completed
-            # checkout inside the polling window.
-            if not already_announced:
-                ui.mandate_passed()
-                detail = body.get("detail") if isinstance(body, dict) else None
-                order = (detail or {}).get("order") if isinstance(detail, dict) else None
-                if isinstance(order, dict):
-                    ui.razorpay_order_created(order.get("id", "-"), order.get("amount"))
-            ui.payment_not_completed(_detail_text(body, status))
+        elif order.get("status") == "PAID":
+            ui.payment_captured()
+        elif order.get("status") == "CANCELLED" or order.get("attempt_status") == "FAILED":
+            ui.payment_not_completed("The checkout was cancelled or the provider rejected the attempt.")
+        elif status == 202:
+            ui.checkout_note(_detail_text(body, status))
         else:
             ui.blocked("PAYMENT CALL FAILED", _detail_text(body, status))
-        return
 
 
 def _detail_text(body, status) -> str:
@@ -325,23 +304,22 @@ def _detail_text(body, status) -> str:
     return f"HTTP {status}: {body}"
 
 
-def _render_receipt_if_complete(result, selected_item, negotiate_body):
-    """Final receipt, only on a genuinely captured payment, built solely
-    from values the system returned."""
-    if result.get("status_code") != 200:
-        return
-    body = result.get("body") or {}
-    order = body.get("order") or {}
-    payment = body.get("payment") or {}
-    amount_paise = order.get("amount")
-    amount = amount_paise / 100 if isinstance(amount_paise, (int, float)) else None
-    ui.receipt(
-        product_name=(selected_item or {}).get("name", "-"),
-        amount=amount,
-        order_id=order.get("id", "-"),
-        guardrail_passed=bool((negotiate_body or {}).get("approved")),
-        payment_id=payment.get("id", "-"),
-    )
+def _render_receipt_if_complete(result, selected_item=None):
+    body = result["body"]
+    order = body.get("order", {})
+    if result["status_code"] == 200 and order.get("status") == "PAID":
+        ui.receipt(
+            product_name=(selected_item or {}).get("name") or f"Catalog item #{body['item_id']}",
+            amount=order["amount_paise"] / 100,
+            order_id=order["id"],
+            provider_order_id=order["razorpay_order_id"],
+        )
+
+
+def resume_checkout(checkout_id: UUID):
+    result = pay_with_checkout(BASE_URL, checkout_id, AGENT_ID)
+    _render_tool_result("pay", {}, result, [], None, None)
+    _render_receipt_if_complete(result)
 
 
 HAPPY_PATH_REQUEST = "Please buy some blue pens for the office."
@@ -409,12 +387,20 @@ if __name__ == "__main__":
             run_happy_path()
         elif arg == "--failure":
             run_failure_path()
+        elif arg == "--resume":
+            try:
+                if len(sys.argv) != 3:
+                    raise ValueError
+                checkout_id = UUID(sys.argv[2])
+            except ValueError:
+                sys.exit("Usage: python demo_agent.py --resume CHECKOUT_ID")
+            resume_checkout(checkout_id)
         elif arg.startswith("--"):
             # An unrecognized flag is far more likely to be a typo than a
             # genuine buy request -- fail loudly instead of silently
             # sending the literal flag text to the agent as a purchase ask.
             print(
-                f"Unrecognized flag: {arg!r}. Use --happy, --failure, "
+                f"Unrecognized flag: {arg!r}. Use --happy, --failure, --resume CHECKOUT_ID, "
                 "a plain-text buy request, or no arguments to be prompted.",
                 file=sys.stderr,
             )
