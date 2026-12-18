@@ -1,7 +1,9 @@
 .venv/
 .env
+.env.*
+!.env.example
 data/store.db
-data/store.db-journal
+data/store.db-*
 __pycache__/
 *.pyc
 *.log

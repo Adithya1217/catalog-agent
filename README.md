@@ -8,6 +8,8 @@
 
 A merchant-side API that makes a small shop transactable by AI buyer agents. A messy raw product catalog is enriched once by an LLM into structured data; agents then browse it, negotiate within hard-coded guardrails, and check out through payments-service and Razorpay Test Mode under a merchant-set spend mandate. Every decision lands in an audit log shown on a live dashboard.
 
+Browse the [live catalog dashboard](https://time-and-co-xdsx.onrender.com/). Hosted checkout runs in Razorpay Test Mode and requires the operator's API key.
+
 - **Catalog** — LLM-enriched descriptions, categories, tags and prices, stored in SQLite and served without per-request LLM calls.
 - **Negotiation** — discounts are decided by deterministic rules (≤5% off, order ≥ ₹10,000). The LLM only explains the decision.
 - **Mandate** — a spend cap and category scope checked server-side *before* any Razorpay order is created.
