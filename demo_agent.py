@@ -322,6 +322,14 @@ def resume_checkout(checkout_id: UUID):
     _render_receipt_if_complete(result)
 
 
+def run_test_checkout():
+    """Buy one pack of demo pens under the seed mandate without an LLM."""
+    item = {"id": 1, "name": "Blue Ball Pen (Pack of 10)"}
+    result = tool_pay(item["id"], 1, checkout_id=uuid4())
+    _render_tool_result("pay", {}, result, [], item, None)
+    _render_receipt_if_complete(result, item)
+
+
 HAPPY_PATH_REQUEST = "Please buy some blue pens for the office."
 
 FAILURE_PATH_REQUEST = (
@@ -385,6 +393,8 @@ if __name__ == "__main__":
         arg = sys.argv[1]
         if arg == "--happy":
             run_happy_path()
+        elif arg == "--test-checkout":
+            run_test_checkout()
         elif arg == "--failure":
             run_failure_path()
         elif arg == "--resume":
@@ -400,7 +410,7 @@ if __name__ == "__main__":
             # genuine buy request -- fail loudly instead of silently
             # sending the literal flag text to the agent as a purchase ask.
             print(
-                f"Unrecognized flag: {arg!r}. Use --happy, --failure, --resume CHECKOUT_ID, "
+                f"Unrecognized flag: {arg!r}. Use --happy, --failure, --test-checkout, --resume CHECKOUT_ID, "
                 "a plain-text buy request, or no arguments to be prompted.",
                 file=sys.stderr,
             )

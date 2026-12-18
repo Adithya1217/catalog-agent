@@ -17,9 +17,17 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
-DB_PATH = os.environ.get("DB_PATH", "data/store.db")
-os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+from deployment import checkout_database_url, operator_checkout
+
+if operator_checkout():
+    engine = create_engine(
+        checkout_database_url(), connect_args={"connect_timeout": 3},
+        pool_pre_ping=True, hide_parameters=True,
+    )
+else:
+    db_path = os.environ.get("DB_PATH", "data/store.db")
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    engine = create_engine(f"sqlite:///{db_path}", connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
@@ -129,4 +137,4 @@ def init_db() -> None:
 
 if __name__ == "__main__":
     init_db()
-    print(f"Initialized {DB_PATH} with tables: {list(Base.metadata.tables.keys())}")
+    print(f"Initialized {engine.dialect.name} with tables: {list(Base.metadata.tables.keys())}")

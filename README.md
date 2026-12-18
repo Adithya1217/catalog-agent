@@ -15,7 +15,7 @@ A merchant-side API that makes a small shop transactable by AI buyer agents. A m
 
 ## Data model
 
-The catalog, mandates and activity log live in SQLite. `CheckoutIntent` also stores the authorized terms, the linked payments-service order and whether capture was logged. The dotted links below are logical references.
+The catalog, mandates and activity log use SQLite by default and PostgreSQL in the Render operator demo. `CheckoutIntent` stores the authorized terms, the linked payments-service order and whether capture was logged. The dotted links below are logical references.
 
 ```mermaid
 erDiagram
@@ -100,11 +100,12 @@ Use sibling checkouts of this repository and the [full payments-service API](htt
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/` | – | Live AI Activity dashboard |
-| `GET` | `/health` | – | SQLite readiness |
+| `GET` | `/health` | – | Catalog database readiness and, in operator mode, private payments API readiness |
 | `GET` | `/catalog` | – | Enriched catalog and merchant checkout price in paise, if available |
 | `POST` | `/negotiate` | `X-API-Key` when configured | Rule-checked offer on the merchant price |
 | `POST` | `/payment` | `X-API-Key` | Start or retry checkout with `checkout_id` (UUID), `agent_id`, `mandate_id`, `item_id`, `quantity` and optional `requested_discount_pct`. Reuse the UUID and the same terms for retries. |
 | `GET` | `/payment/{checkout_id}?agent_id=…` | `X-API-Key` | Read current checkout state. A linked Razorpay order is ready for Checkout. Only `PAID` confirms capture. |
+| `POST` | `/webhooks/razorpay` | Razorpay signature | Relay Test Mode events to the private payment API in operator mode |
 | `GET` | `/audit-log` | – | Decision timeline |
 
 Checkout uses prices and categories maintained by the merchant in `payment.py`. The seeded range-priced pencil box and variable combo are browse-only. The shared API key grants trusted callers access to the catalog's payment routes. The server checks that the declared buyer owns the mandate and that the purchase fits its status, scope and cap.
@@ -128,9 +129,27 @@ docker run -p 8000:8000 --env-file .env -v time-and-co-data:/app/data time-and-c
 
 The container seeds an empty database on start, runs as a non-root user, persists SQLite on the `/app/data` volume, and exposes a `HEALTHCHECK` against `/health`. The seed loads `data/seed_data.json`, a pre-enriched catalog snapshot, so no enrichment run is needed.
 
-For checkout from Docker, set `PAYMENTS_SERVICE_URL` to an origin reachable from inside the catalog container, such as the payments API service name and port on a shared private Docker network. Use the loopback URL for the host-side setup above.
+**Render Free operator checkout**
 
-**PaaS (Render, Railway, Heroku, …)** — `render.yaml` (Render blueprint) and the `Procfile` are ready; use `/health` as the health-check path. Enable checkout only when the catalog can reach a trusted private payments-service API.
+Use the repository root as the Docker build context and `./Dockerfile` as the Dockerfile. Clear any Render Docker Command override so the image can run `python start.py`. Set the health check path to `/health`. The catalog listens on `0.0.0.0:$PORT`. The image runs the pinned full payments-service on `127.0.0.1:8001` in operator mode. BuildKit checks the public source archive's SHA-256 and installs the payments project's locked dependencies into a separate Python 3.11 environment. [Render Docker configuration](https://render.com/docs/docker)
+
+Set these variables in Render at runtime:
+
+| Variable | Value |
+|---|---|
+| `CHECKOUT_MODE` | `operator` enables the demo. The image defaults to `browse`, which uses SQLite and disables checkout. |
+| `CHECKOUT_DATABASE_URL` | Direct Neon connection URI for the dedicated `checkout_demo` database. Use `sslmode=verify-full&channel_binding=require`. The image verifies the database host against its CA bundle. Both apps use this database. |
+| `API_KEY` | Random shared key for the trusted operator running the CLI. |
+| `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` | Matching Razorpay Test Mode pair. |
+| `RAZORPAY_WEBHOOK_SECRET` | Signing secret for the Test Mode webhook at `https://YOUR-SERVICE.onrender.com/webhooks/razorpay`. Subscribe to `payment.captured`. |
+
+Startup applies the payments migrations and seeds the catalog before serving requests. Public traffic reaches the catalog and one webhook endpoint. The webhook passes the original body, signature and event ID to the private API, which verifies and deduplicates it. Current checkout and payment records persist in PostgreSQL across deploys. Starting with a fresh database seeds a fresh catalog. [Neon TLS](https://neon.com/docs/connect/connect-securely) · [Razorpay webhook validation](https://razorpay.com/docs/webhooks/validate-test)
+
+In the operator's local CLI environment, set `API_BASE_URL` to the HTTPS catalog URL, use the same `API_KEY` and set the matching public `RAZORPAY_KEY_ID`. Run `python demo_agent.py --test-checkout` to buy one ₹45 demo pack without Gemini. Complete the payment in Razorpay Test Mode and keep its checkout ID. After a redeploy, run `python demo_agent.py --resume CHECKOUT_ID` and check the paid receipt. Send a request to wake Render before starting the CLI or testing a webhook. Scheduled reconciliation runs while the service is awake and can recover a capture after the order has been waiting for ten minutes. [Render Free idle behavior](https://render.com/docs/free#spinning-down-on-idle)
+
+To rehearse locally with a fake provider and disposable TLS PostgreSQL, build with `docker build --platform linux/amd64 -t catalog-operator-local:verify .` and run `python3 tests/operator_smoke.py catalog-operator-local:verify`. The smoke test requires Docker and OpenSSL.
+
+The `Procfile` remains available for a native runtime with a separately hosted private payments API.
 
 **CI** — `.github/workflows/ci.yml` installs dependencies, runs the guardrail and checkout checks and smoke-imports the app on every push.
 
@@ -155,5 +174,5 @@ storefront/                    Static storefront page
 
 - Test Mode requires a human to complete Checkout. The CLI polls payments-service, which needs a signed capture webhook or reconciliation to reach `PAID`.
 - One mandate is a single-transaction cap, not a running balance.
-- Single merchant, single mandate, SQLite storage. Scaling past one instance would mean swapping SQLite for a server database in `models.py`.
+- Single merchant and seeded mandate. Hosted checkout is an operator-only Test Mode demo using a shared key.
 - `/catalog`, `/audit-log` and the dashboard are public; put them behind your proxy's auth if the data is sensitive.

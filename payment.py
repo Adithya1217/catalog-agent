@@ -9,11 +9,13 @@ from uuid import UUID
 import requests
 from fastapi import HTTPException
 from sqlalchemy import update
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 import audit
 import negotiate
+from deployment import PAYMENTS_ORIGIN, operator_checkout
 from models import CatalogItem, CheckoutIntent, Mandate
 
 # Merchant-approved prices per sellable unit, paired with the merchant's categories.
@@ -85,6 +87,9 @@ def authorize(db: Session, mandate: Mandate, item: CatalogItem, quantity: int, d
 
 class PaymentsService:
     def __init__(self):
+        if operator_checkout():
+            self.url = PAYMENTS_ORIGIN
+            return
         url = os.environ.get("PAYMENTS_SERVICE_URL", "").rstrip("/")
         try:
             target = urlsplit(url)
@@ -125,6 +130,7 @@ def check_terms(intent: CheckoutIntent, terms: dict) -> None:
 
 def store_intent(db: Session, checkout_id: str, terms: dict, amount: int, service_url: str) -> CheckoutIntent:
     # Commit the key binding before sending traffic. Concurrent callers converge on one row.
+    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
     db.execute(insert(CheckoutIntent).values(
         id=checkout_id, **terms, amount_paise=amount, service_url=service_url,
     ).on_conflict_do_nothing(index_elements=[CheckoutIntent.id]))

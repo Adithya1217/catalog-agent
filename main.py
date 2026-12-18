@@ -20,23 +20,28 @@ from typing import Annotated
 from uuid import UUID
 import logging
 import os
+import re
 import secrets
 from datetime import datetime
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 import audit
 import negotiate
 import payment
+from deployment import PAYMENTS_ORIGIN, operator_checkout
 from models import AuditLog, CatalogItem, CheckoutIntent, SessionLocal, init_db
 
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+PRIVATE_AUDIT_ACTIONS = {"payment", "mandate_check"}
 
 
 def require_api_key(x_api_key: str | None = Header(default=None)):
@@ -48,6 +53,8 @@ def require_api_key(x_api_key: str | None = Header(default=None)):
 
 
 def require_payment_key(x_api_key: str | None = Header(default=None)):
+    if os.environ.get("CHECKOUT_MODE") == "browse":
+        raise HTTPException(404, "Checkout is disabled")
     if not os.environ.get("API_KEY"):
         raise HTTPException(503, "Catalog payments require a configured API key")
     require_api_key(x_api_key)
@@ -73,9 +80,41 @@ def get_db():
 
 @app.get("/health")
 def health(db: Session = Depends(get_db)):
-    """Liveness/readiness probe: confirms the database is reachable."""
-    db.execute(text("SELECT 1"))
+    """Readiness checks catalog storage and the private API in operator mode."""
+    try:
+        db.execute(text("SELECT 1"))
+        if operator_checkout():
+            with httpx.Client(trust_env=False, timeout=2) as client:
+                client.get(f"{PAYMENTS_ORIGIN}/health").raise_for_status()
+    except (SQLAlchemyError, httpx.HTTPError):
+        return JSONResponse({"status": "unavailable"}, status_code=503)
     return {"status": "ok"}
+
+
+if operator_checkout():
+    @app.post("/webhooks/razorpay", include_in_schema=False)
+    async def relay_razorpay(request: Request):
+        signatures = request.headers.getlist("x-razorpay-signature")
+        if len(signatures) != 1 or not re.fullmatch(r"[0-9a-fA-F]{64}", signatures[0]):
+            return JSONResponse({"error": "invalid_signature"}, status_code=400)
+        event_ids = request.headers.getlist("x-razorpay-event-id")
+        if len(event_ids) != 1 or not re.fullmatch(r"[!-~]{1,255}", event_ids[0]):
+            return JSONResponse({"error": "missing_event_id"}, status_code=400)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 1024 * 1024:
+                return JSONResponse({"error": "malformed_event"}, status_code=400)
+            body.extend(chunk)
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+                result = await client.post(f"{PAYMENTS_ORIGIN}/webhooks/razorpay", content=bytes(body), headers={
+                    "Content-Type": "application/json",
+                    "X-Razorpay-Signature": signatures[0],
+                    "X-Razorpay-Event-Id": event_ids[0],
+                })
+        except httpx.RequestError:
+            return JSONResponse({"error": "payments_unavailable"}, status_code=503)
+        return Response(result.content, status_code=result.status_code, media_type="application/json")
 
 
 @app.get("/")
@@ -224,9 +263,9 @@ def get_audit_log(db: Session = Depends(get_db)):
             "decision": e.decision,
             "reason": e.reason,
             "reasoning_basis": e.reasoning_basis,
-            "linked_entity_type": e.linked_entity_type,
-            "linked_entity_id": e.linked_entity_id,
-            "metadata": e.log_metadata,
+            "linked_entity_type": e.linked_entity_type if e.action not in PRIVATE_AUDIT_ACTIONS else None,
+            "linked_entity_id": e.linked_entity_id if e.action not in PRIVATE_AUDIT_ACTIONS else None,
+            "metadata": e.log_metadata if e.action not in PRIVATE_AUDIT_ACTIONS else None,
         }
         for e in entries
     ]
