@@ -72,7 +72,7 @@ def serve() -> int:
             raise RuntimeError("Database schema setup failed")
 
     catalog_env = {**os.environ, "PYTHONPATH": ""}
-    for name in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET", "ADMIN_TOKEN"):
+    for name in ("RAZORPAY_WEBHOOK_SECRET", "ADMIN_TOKEN"):
         catalog_env.pop(name, None)
 
     try:

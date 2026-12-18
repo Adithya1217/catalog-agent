@@ -7,7 +7,9 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import requests
+import razorpay
 from fastapi import HTTPException
+from razorpay.errors import SignatureVerificationError
 from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -82,7 +84,25 @@ def authorize(db: Session, mandate: Mandate, item: CatalogItem, quantity: int, d
             linked_entity_id=mandate.id, db=db,
         )
         raise HTTPException(403, reason)
+    if amount < 100:
+        raise HTTPException(422, "Checkout requires at least 100 paise")
     return amount
+
+
+def verify_checkout_signature(order_id: str, payment_id: str, signature: str) -> None:
+    key_id = os.environ.get("RAZORPAY_KEY_ID", "")
+    secret = os.environ.get("RAZORPAY_KEY_SECRET", "")
+    if not re.fullmatch(r"rzp_test_[A-Za-z0-9]+", key_id) or not secret:
+        raise HTTPException(503, "Razorpay Test Mode verification is unavailable")
+    client = razorpay.Client(auth=(key_id, secret))
+    try:
+        client.utility.verify_payment_signature({
+            "razorpay_order_id": order_id,
+            "razorpay_payment_id": payment_id,
+            "razorpay_signature": signature,
+        })
+    except SignatureVerificationError:
+        raise HTTPException(400, "Invalid Razorpay payment signature") from None
 
 
 class PaymentsService:

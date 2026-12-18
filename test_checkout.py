@@ -1,6 +1,8 @@
 """Catalog checkout tests with a disposable SQLite DB and a scripted upstream."""
 
 from contextlib import contextmanager
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -22,6 +24,7 @@ from models import AuditLog, Base, CatalogItem, CheckoutIntent, Mandate
 
 
 KEY = {"X-API-Key": "local-catalog-test"}
+TEST_SECRET = "local-only-test-secret"
 AGENT = "demo-buyer-agent-01"
 SERVICE = "http://127.0.0.1:8001"
 ORDER = "956e6c37-8d70-4e63-a559-39524ba31e1e"
@@ -141,6 +144,54 @@ class CatalogCheckoutTests(unittest.TestCase):
             self.assertEqual(503, self.post().status_code)
         self.start.assert_not_called()
 
+    def test_standard_checkout_verifies_signature_against_linked_order(self):
+        route = "/api/create-order"
+        self.assertEqual(401, self.client.post(route, json=self.intent).status_code)
+        self.assertEqual(422, self.client.post(route, json={**self.intent, "amount": 100}, headers=KEY).status_code)
+        with patch.dict(payment.MERCHANT_OFFERS, {"Blue Ball Pen (Pack of 10)": (49, "stationery/writing")}):
+            self.assertEqual(422, self.client.post(route, json=self.intent, headers=KEY).status_code)
+        self.start.assert_not_called()
+        linked = self.order("AWAITING_PAYMENT", "LINKED")
+        self.start.side_effect = [(201, {"id": ORDER}), self.order("PENDING"), (201, {}), linked, linked]
+        created = self.client.post(route, json=self.intent, headers=KEY)
+        self.assertEqual(200, created.status_code, created.text)
+        self.assertEqual(("order_Test123", 9000, "INR"), tuple(created.json()[key] for key in ("order_id", "amount", "currency")))
+        self.assertEqual(created.json(), self.client.post(route, json=self.intent, headers=KEY).json())
+
+        self.start.side_effect = None
+        self.start.return_value = linked
+        original_signature = hmac.new(TEST_SECRET.encode(), b"order_Test123|pay_TestCapture", hashlib.sha256).hexdigest()
+        payload = {"checkout_id": self.intent["checkout_id"], "agent_id": AGENT,
+                   "razorpay_order_id": "order_Test123", "razorpay_payment_id": "pay_TestCapture",
+                   "razorpay_signature": original_signature}
+        verify = "/api/verify-payment"
+        self.assertEqual(401, self.client.post(verify, json=payload).status_code)
+        self.assertEqual(400, self.client.post(verify, headers=KEY).status_code)
+        with patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_Example", "RAZORPAY_KEY_SECRET": TEST_SECRET}):
+            for changes, expected in [
+                ({"razorpay_order_id": "order_Different"}, 400),
+                ({"razorpay_payment_id": "pay_Different"}, 400),
+                ({"razorpay_signature": "0" * 64}, 400),
+                ({"agent_id": "someone-else"}, 404),
+            ]:
+                with self.subTest(changes=changes):
+                    self.assertEqual(expected, self.client.post(verify, json={**payload, **changes}, headers=KEY).status_code)
+            result = self.client.post(verify, json=payload, headers=KEY)
+        self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual({"verified": True}, result.json())
+        self.assertEqual("AWAITING_PAYMENT", self.status().json()["order"]["status"])
+        with self.db() as db:
+            self.assertEqual([], db.scalars(select(AuditLog)).all())
+
+    def test_standard_order_surfaces_provider_rejection(self):
+        self.start.side_effect = [
+            (201, {"id": ORDER}), self.order("PENDING"),
+            (502, {"error": "provider_rejected"}), self.order("PENDING", "FAILED"),
+        ]
+        response = self.client.post("/api/create-order", json=self.intent, headers=KEY)
+        self.assertEqual(500, response.status_code)
+        self.assertNotIn("provider_rejected", response.text)
+
 
 class CheckoutCLITests(unittest.TestCase):
     def test_human_page_opens_once_with_linked_id_then_paid_resume_stays_closed(self):
@@ -152,29 +203,48 @@ class CheckoutCLITests(unittest.TestCase):
         pages = []
 
         @contextmanager
-        def observe_page(received_order, key):
-            pages.append((received_order, key))
-            with original(received_order, key) as url:
+        def observe_page(key, get_status, verify_payment):
+            pages.append(key)
+            with original(key, get_status, verify_payment) as (url, verified):
                 html = checkout.requests.get(url, timeout=2).text
-                self.assertIn('"order_id": "order_Test123"', html)
-                self.assertIn('"key": "rzp_test_Example"', html)
-                self.assertNotIn("razorpay_signature", html)
-                self.assertIn("Check the terminal for capture confirmation", html)
-                yield url
+                self.assertIn('const key = "rzp_test_Example"', html)
+                self.assertNotIn("order_Test123", html)
+                self.assertNotIn("RAZORPAY_KEY_SECRET", html)
+                self.assertIn('post("/api/create-order"', html)
+                self.assertIn('post("/api/verify-payment"', html)
+                yield url, verified
 
         original = checkout._serve_checkout
         with (
             patch.dict(os.environ, {"RAZORPAY_KEY_ID": "rzp_test_Example"}),
-            patch.object(checkout, "_catalog_request", side_effect=[pending, linked, paid, paid]) as request,
+            patch.object(checkout, "_catalog_request", side_effect=[pending, linked, linked,
+                         {"status_code": 200, "body": {"verified": True}}, paid, paid]) as request,
             patch.object(checkout, "_serve_checkout", observe_page),
             patch.object(checkout.webbrowser, "open") as browser,
         ):
             checkout_id = uuid4()
+
+            def use_page(url):
+                origin = url.rstrip("/")
+                headers = {"Origin": origin}
+                def post(path, data, request_headers=headers):
+                    return checkout.requests.post(origin + path, json=data, headers=request_headers, timeout=2)
+                self.assertEqual(403, post("/api/create-order", {}, {"Origin": "https://example.test"}).status_code)
+                self.assertEqual({"order_id": order["razorpay_order_id"], "amount": 9000, "currency": "INR"},
+                                 post("/api/create-order", {}).json())
+                callback = {"razorpay_order_id": order["razorpay_order_id"], "razorpay_payment_id": "pay_TestCapture",
+                            "razorpay_signature": "1" * 64}
+                self.assertEqual({"verified": True}, post("/api/verify-payment", callback).json())
+                self.assertEqual({**callback, "checkout_id": str(checkout_id), "agent_id": AGENT},
+                                 request.call_args.kwargs["json"])
+
+            browser.side_effect = use_page
             self.assertEqual(paid, checkout.pay_with_checkout(SERVICE, checkout_id, AGENT, payload={}, interval=0))
             self.assertEqual(paid, checkout.pay_with_checkout(SERVICE, checkout_id, AGENT, interval=0))
             browser.assert_called_once()
-            self.assertEqual(["POST", "GET", "GET", "GET"], [call.args[0] for call in request.call_args_list])
-        self.assertEqual([(order, "rzp_test_Example")], pages)
+            self.assertEqual(["POST", "GET", "GET", "POST", "GET", "GET"], [call.args[0] for call in request.call_args_list])
+            self.assertEqual("/api/create-order", request.call_args_list[0].args[2])
+        self.assertEqual(["rzp_test_Example"], pages)
 
     def test_repeated_model_pay_calls_issue_one_checkout(self):
         def turn(args):

@@ -76,12 +76,12 @@ Use sibling checkouts of this repository and the [full payments-service API](htt
    python3 -m venv .venv
    source .venv/bin/activate
    pip install -r requirements.txt
-   cp .env.example .env
+   test -f .env || cp .env.example .env
    python seed.py
-   uvicorn main:app --host 127.0.0.1 --port 8000
+   uvicorn main:app --env-file .env --host 127.0.0.1 --port 8000
    ```
 
-3. In another catalog terminal, run `.venv/bin/python demo_agent.py --happy` for blue pens or `.venv/bin/python demo_agent.py --failure` for the bulk sticky notes cap rejection. Open the printed Checkout link and finish a [Razorpay Test Mode payment](https://razorpay.com/docs/payments/dashboard/test-live-modes). The receipt appears when payments-service reports `PAID`. Keep the printed checkout ID and use `.venv/bin/python demo_agent.py --resume CHECKOUT_ID` if the browser closes, capture is still pending, or the service is temporarily unavailable. A new purchase run creates a new checkout ID.
+3. In another catalog terminal, run `.venv/bin/python demo_agent.py --test-checkout` to order one ₹45 pack of blue pens without Gemini. Open the printed local link, click **Pay**, and complete a [Razorpay Test Mode payment](https://razorpay.com/docs/payments/dashboard/test-live-modes). The page reports signature verification and the terminal prints the receipt once payments-service reports `PAID`. Keep the checkout ID and run `.venv/bin/python demo_agent.py --resume CHECKOUT_ID` after a browser close, pending capture, or temporary service outage. A new purchase run creates a new checkout ID.
 
 ## Configuration
 
@@ -89,8 +89,9 @@ Use sibling checkouts of this repository and the [full payments-service API](htt
 |---|---|
 | `GEMINI_API_KEY` | Required for model-assisted browsing and negotiation explanations. Seeding and checkout authorization work without it. |
 | `PAYMENTS_SERVICE_URL` | Full API origin reachable by the catalog server, for example `http://127.0.0.1:8001`. Use loopback or a trusted private network. The public Render walkthrough cannot process checkout. |
-| `RAZORPAY_KEY_ID` | Public `rzp_test_…` key ID for the CLI, matching the test key configured in payments-service. The key secret and webhook secret belong only in payments-service. |
-| `API_KEY` | Shared key for trusted catalog callers. Required for both payment endpoints. When configured, negotiation also requires it. |
+| `RAZORPAY_KEY_ID` | Public `rzp_test_…` key ID for the catalog server and CLI, matching the key configured in payments-service. |
+| `RAZORPAY_KEY_SECRET` | Matching Test Mode secret for the catalog server's signature verification and for order creation in payments-service. The browser receives the public key ID. |
+| `API_KEY` | Shared key for trusted catalog callers. Required by the payment and Checkout endpoints. When configured, negotiation also requires it. |
 | `DB_PATH` | SQLite file location, default `data/store.db`. Keep it across restarts to resume checkouts. |
 | `LOG_LEVEL` | Log level, default `INFO`. |
 | `API_BASE_URL` | Catalog API origin for the CLI, default `http://localhost:8000`. |
@@ -104,6 +105,8 @@ Use sibling checkouts of this repository and the [full payments-service API](htt
 | `GET` | `/catalog` | – | Enriched catalog and merchant checkout price in paise, if available |
 | `POST` | `/negotiate` | `X-API-Key` when configured | Rule-checked offer on the merchant price |
 | `POST` | `/payment` | `X-API-Key` | Start or retry checkout with `checkout_id` (UUID), `agent_id`, `mandate_id`, `item_id`, `quantity` and optional `requested_discount_pct`. Reuse the UUID and the same terms for retries. |
+| `POST` | `/api/create-order` | `X-API-Key` | Start or retry the same authorized checkout. Once linked, the response includes Razorpay `order_id`, `amount` in paise and `currency`. A pending order returns `202`. |
+| `POST` | `/api/verify-payment` | `X-API-Key` | Check `checkout_id`, `agent_id` and the three fields returned by Razorpay Checkout against the linked provider order. A verified signature returns `{"verified": true}`. Capture is confirmed by webhook or reconciliation. |
 | `GET` | `/payment/{checkout_id}?agent_id=…` | `X-API-Key` | Read current checkout state. A linked Razorpay order is ready for Checkout. Only `PAID` confirms capture. |
 | `POST` | `/webhooks/razorpay` | Razorpay signature | Relay Test Mode events to the private payment API in operator mode |
 | `GET` | `/audit-log` | – | Decision timeline |

@@ -13,6 +13,7 @@ from uuid import uuid4
 
 
 API_KEY = "local-only-operator-key"
+CHECKOUT_SECRET = "local-smoke-only"
 WEBHOOK_SECRET = "local-only-webhook-secret"
 DB_URL = "postgresql://postgres:local-smoke-only@database/checkout_demo?sslmode=verify-full"
 AGENT = "demo-buyer-agent-01"
@@ -27,6 +28,8 @@ def probe(host, phase, *args):
             assert len(client.get("/catalog").json()) == 15
             assert client.post("/webhooks/razorpay").status_code == 404
             assert client.post("/payment", headers={"X-API-Key": API_KEY}, json={}).status_code == 404
+            for route in ("/api/create-order", "/api/verify-payment"):
+                assert client.post(route, headers={"X-API-Key": API_KEY}, json={}).status_code == 404
             return
 
         checkout_id = args[0]
@@ -51,7 +54,7 @@ def probe(host, phase, *args):
         terms = {"checkout_id": checkout_id, "agent_id": AGENT, "item_id": 1, "mandate_id": 1, "quantity": 1}
 
         def start(_):
-            result = client.post("/payment", headers=headers, json=terms)
+            result = client.post("/api/create-order", headers=headers, json=terms)
             assert result.status_code in (200, 202), result.text
 
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -61,8 +64,19 @@ def probe(host, phase, *args):
 
         if phase == "missed":
             return
+
+        order_id, payment_id = order["razorpay_order_id"], "pay_SmokeCapture"
+        signature = hmac.new(CHECKOUT_SECRET.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+        callback = {"checkout_id": checkout_id, "agent_id": AGENT, "razorpay_order_id": order_id,
+                    "razorpay_payment_id": payment_id, "razorpay_signature": signature}
+        verify = "/api/verify-payment"
+        assert client.post(verify, json=callback).status_code == 401
+        assert client.post(verify, headers=headers, json={**callback, "razorpay_signature": "0" * 64}).status_code == 400
+        assert client.post(verify, headers=headers, json=callback).json() == {"verified": True}
+        assert client.get(path, headers=headers).json()["order"]["status"] == "AWAITING_PAYMENT"
+
         event = {"event": "payment.captured", "payload": {"payment": {"entity": {
-            "id": "pay_SmokeCapture", "order_id": order["razorpay_order_id"],
+            "id": payment_id, "order_id": order_id,
             "status": "captured", "amount": 4500, "currency": "INR", "captured": True,
         }}}}
         body = (json.dumps(event, indent=2) + "\n").encode()
@@ -142,7 +156,7 @@ def smoke(image):
 
             fixture = script.with_name("fake_razorpay.py")
             runtime = ("-e", "CHECKOUT_MODE=operator", "-e", "RAZORPAY_KEY_ID=rzp_test_Smoke",
-                       "-e", "RAZORPAY_KEY_SECRET=local-smoke-only", "-e", f"RAZORPAY_WEBHOOK_SECRET={WEBHOOK_SECRET}",
+                       "-e", f"RAZORPAY_KEY_SECRET={CHECKOUT_SECRET}", "-e", f"RAZORPAY_WEBHOOK_SECRET={WEBHOOK_SECRET}",
                        "-v", f"{cert}:/etc/ssl/certs/ca-certificates.crt:ro",
                        "-v", f"{fixture}:/opt/payments/.venv/lib/python3.11/site-packages/sitecustomize.py:ro")
             # Allow the DB's first initialization to finish before testing hostname validation.
@@ -177,7 +191,7 @@ def smoke(image):
                          "python", "demo_agent.py", "--resume", checkout_id)
             assert "TRANSACTION COMPLETE" in cli and "₹45.00" in cli, cli
             assert sql("SELECT count(*) FROM checkout_intents WHERE paid_logged") == "1"
-            print("Signed capture, event deduplication and six concurrent retries passed. A fresh container resumes PAID.", flush=True)
+            print("Checkout signature, signed capture, event deduplication and six concurrent retries passed. A fresh container resumes PAID.", flush=True)
 
             missed_id = str(uuid4())
             run_probe("missed", missed_id)

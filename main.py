@@ -25,7 +25,7 @@ import secrets
 from datetime import datetime
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -198,25 +198,30 @@ class PaymentRequest(NegotiateRequest):
     checkout_id: UUID
 
 
-def checkout_response(db: Session, intent: CheckoutIntent, *, start: bool, mandate_active: bool):
+def checkout_response(db: Session, intent: CheckoutIntent, *, start: bool, mandate_active: bool, standard: bool = False):
     order = payment.advance(payment.PaymentsService(), db, intent, start=start)
     if order["status"] == "PAID":
         payment.record_capture(db, intent)
     elif order["status"] != "CANCELLED" and not mandate_active:
         raise HTTPException(403, "Mandate is not active")
     pending = order["status"] == "PENDING" and order.get("attempt_status") != "FAILED"
-    return JSONResponse({
+    details = {
         "checkout_id": intent.id,
         "mandate_id": intent.mandate_id,
         "item_id": intent.item_id,
         "quantity": intent.quantity,
         "requested_discount_pct": float(intent.requested_discount_pct),
         "order": order,
-    }, status_code=202 if pending else 200)
+    }
+    if standard:
+        if order.get("attempt_status") == "FAILED":
+            raise HTTPException(500, "Razorpay could not create this checkout order")
+        if "razorpay_order_id" in order:
+            details.update(order_id=order["razorpay_order_id"], amount=order["amount_paise"], currency=order["currency"])
+    return JSONResponse(details, status_code=202 if pending else 200)
 
 
-@app.post("/payment", dependencies=[Depends(require_payment_key)])
-def fire_payment(req: PaymentRequest, db: Session = Depends(get_db)):
+def authorize_checkout(req: PaymentRequest, db: Session) -> CheckoutIntent:
     mandate = payment.owned_mandate(db, req.mandate_id, req.agent_id)
     checkout_id = str(req.checkout_id)
     terms = req.model_dump(exclude={"checkout_id"})
@@ -234,16 +239,56 @@ def fire_payment(req: PaymentRequest, db: Session = Depends(get_db)):
         intent = payment.store_intent(db, checkout_id, terms, amount, payment.PaymentsService().url)
     if intent.amount_paise != amount:
         raise HTTPException(409, "Merchant price changed since this checkout started")
-    return checkout_response(db, intent, start=True, mandate_active=True)
+    return intent
+
+
+@app.post("/payment", dependencies=[Depends(require_payment_key)])
+def fire_payment(req: PaymentRequest, db: Session = Depends(get_db)):
+    return checkout_response(db, authorize_checkout(req, db), start=True, mandate_active=True)
+
+
+@app.post("/api/create-order", dependencies=[Depends(require_payment_key)])
+def create_order(req: PaymentRequest, db: Session = Depends(get_db)):
+    return checkout_response(db, authorize_checkout(req, db), start=True, mandate_active=True, standard=True)
+
+
+def owned_checkout(db: Session, checkout_id: UUID, agent_id: str) -> CheckoutIntent:
+    intent = db.get(CheckoutIntent, str(checkout_id))
+    if intent is None or intent.agent_id != agent_id:
+        raise HTTPException(404, "Checkout not found")
+    return intent
 
 
 @app.get("/payment/{checkout_id}", dependencies=[Depends(require_payment_key)])
 def payment_status(checkout_id: UUID, agent_id: BuyerID, db: Session = Depends(get_db)):
-    intent = db.get(CheckoutIntent, str(checkout_id))
-    if intent is None or intent.agent_id != agent_id:
-        raise HTTPException(404, "Checkout not found")
+    intent = owned_checkout(db, checkout_id, agent_id)
     mandate = payment.owned_mandate(db, intent.mandate_id, agent_id)
     return checkout_response(db, intent, start=False, mandate_active=mandate.status == "active")
+
+
+class VerifyPaymentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    checkout_id: UUID
+    agent_id: BuyerID
+    razorpay_order_id: Annotated[str, Field(pattern=r"^order_[A-Za-z0-9]+$", max_length=80)]
+    razorpay_payment_id: Annotated[str, Field(pattern=r"^pay_[A-Za-z0-9]+$", max_length=80)]
+    razorpay_signature: Annotated[str, Field(pattern=r"^[a-fA-F0-9]{64}$")]
+
+
+@app.post("/api/verify-payment", dependencies=[Depends(require_payment_key)])
+def verify_payment(payload: Annotated[object, Body()] = None, db: Session = Depends(get_db)):
+    try:
+        req = VerifyPaymentRequest.model_validate(payload)
+    except ValueError:
+        raise HTTPException(400, "Missing or invalid Razorpay checkout fields") from None
+    intent = owned_checkout(db, req.checkout_id, req.agent_id)
+    order = payment.advance(payment.PaymentsService(), db, intent, start=False)
+    expected_order = order.get("razorpay_order_id")
+    if not expected_order or req.razorpay_order_id != expected_order:
+        raise HTTPException(400, "Razorpay order does not match this checkout")
+    payment.verify_checkout_signature(expected_order, req.razorpay_payment_id, req.razorpay_signature)
+    return {"verified": True}
 
 
 # ---------------------------------------------------------------------------
